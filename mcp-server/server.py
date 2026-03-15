@@ -1,300 +1,328 @@
 """
 MCP Self-Hosted Server with SSE Transport
 ==========================================
-Gives any open-source AI (e.g. Kai) the following capabilities:
-  - execute_code       : Run Lua, Python, JS, TS, C, C++ snippets
-  - test_code          : Run code and compare output to expected
-  - think_deeply       : Structured deep-thinking / chain-of-thought
-  - solve_math         : Symbolic mathematics (simplify, solve, diff, integrate, etc.)
-  - set_canvas         : Tell the AI which rendering environment is active
-  - get_canvas         : Get current canvas context and render hints
-  - list_canvases      : List all supported canvas types
+Pure Python — no Rust, no pydantic, no compilation needed.
+Implements MCP protocol (JSON-RPC 2.0 over SSE) manually.
 
-Run locally:
-  python server.py
+Dependencies (all pure Python, install without Rust):
+  pip install starlette uvicorn sympy anyio
 
-Then connect your AI to:
+Run:
+  python server.py [--host 0.0.0.0] [--port 8000]
+
+Connect your AI to:
   http://localhost:8000/sse
 """
 
 import json
+import uuid
 import asyncio
+import argparse
 from typing import Any
 
-from mcp.server import Server
-from mcp.server.sse import SseServerTransport
-from mcp.types import (
-    Tool,
-    TextContent,
-    CallToolResult,
-    ListToolsResult,
-)
 from starlette.applications import Starlette
-from starlette.routing import Route, Mount
+from starlette.routing import Route
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, JSONResponse
+from starlette.background import BackgroundTask
 import uvicorn
 
 from tools.executor import execute_code, test_code
-from tools.thinking import think_deeply, get_thought_history
+from tools.thinking import think_deeply
 from tools.math_tools import solve_math
 from tools.canvas import set_canvas, get_canvas, list_canvases
 
 # ---------------------------------------------------------------------------
-# MCP Server setup
+# Session management — each SSE connection gets its own queue
 # ---------------------------------------------------------------------------
 
-mcp = Server("kai-mcp-server")
-
+_sessions: dict[str, asyncio.Queue] = {}
 
 # ---------------------------------------------------------------------------
-# Tool definitions
+# Tool registry
 # ---------------------------------------------------------------------------
 
-TOOLS: list[Tool] = [
-    Tool(
-        name="execute_code",
-        description=(
-            "Execute a code snippet in the specified language and return stdout, stderr, and exit code. "
+TOOLS = [
+    {
+        "name": "execute_code",
+        "description": (
+            "Execute a code snippet and return stdout, stderr, and exit code. "
             "Supported languages: python, javascript, typescript, lua, c, cpp"
         ),
-        inputSchema={
+        "inputSchema": {
             "type": "object",
             "properties": {
-                "language": {
-                    "type": "string",
-                    "description": "Programming language: python, javascript, typescript, lua, c, cpp",
-                },
-                "code": {
-                    "type": "string",
-                    "description": "The source code to execute.",
-                },
+                "language": {"type": "string", "description": "python | javascript | typescript | lua | c | cpp"},
+                "code": {"type": "string", "description": "Source code to run"},
             },
             "required": ["language", "code"],
         },
-    ),
-    Tool(
-        name="test_code",
-        description=(
-            "Execute code and compare its stdout to an expected output string. "
-            "Returns whether the test passed, plus full output details."
-        ),
-        inputSchema={
+    },
+    {
+        "name": "test_code",
+        "description": "Run code and compare its stdout to an expected output string. Returns pass/fail.",
+        "inputSchema": {
             "type": "object",
             "properties": {
-                "language": {"type": "string", "description": "Programming language"},
-                "code": {"type": "string", "description": "The source code to test"},
-                "expected_output": {
-                    "type": "string",
-                    "description": "The exact expected stdout (will be trimmed for comparison)",
-                },
+                "language": {"type": "string"},
+                "code": {"type": "string"},
+                "expected_output": {"type": "string", "description": "Expected stdout (trimmed for comparison)"},
             },
             "required": ["language", "code", "expected_output"],
         },
-    ),
-    Tool(
-        name="think_deeply",
-        description=(
+    },
+    {
+        "name": "think_deeply",
+        "description": (
             "Generate a structured reasoning scaffold for a complex problem. "
-            "Choose a strategy to guide the thinking process. "
             "Strategies: chain_of_thought | devil_advocate | first_principles | analogical | decompose"
         ),
-        inputSchema={
+        "inputSchema": {
             "type": "object",
             "properties": {
-                "problem": {
-                    "type": "string",
-                    "description": "The problem or question to reason through.",
-                },
+                "problem": {"type": "string", "description": "The problem to reason through"},
                 "strategy": {
                     "type": "string",
-                    "description": "Reasoning strategy: chain_of_thought (default), devil_advocate, first_principles, analogical, decompose",
+                    "description": "chain_of_thought (default) | devil_advocate | first_principles | analogical | decompose",
                     "default": "chain_of_thought",
                 },
                 "hints": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of known facts or constraints to incorporate.",
+                    "description": "Optional known facts or constraints",
                 },
             },
             "required": ["problem"],
         },
-    ),
-    Tool(
-        name="solve_math",
-        description=(
-            "Perform symbolic mathematics on an expression. "
-            "Operations: simplify | expand | factor | solve | diff | integrate | limit | series | evaluate | latex_render. "
-            "For limit, use format 'expr, point' e.g. 'sin(x)/x, 0'. "
-            "For series, use 'expr, point, order' e.g. 'exp(x), 0, 5'."
+    },
+    {
+        "name": "solve_math",
+        "description": (
+            "Symbolic mathematics. Operations: simplify | expand | factor | solve | diff | integrate | "
+            "limit | series | evaluate | latex_render. "
+            "For limit: 'expr, point' e.g. 'sin(x)/x, 0'. "
+            "For series: 'expr, point, order' e.g. 'exp(x), 0, 5'."
         ),
-        inputSchema={
+        "inputSchema": {
             "type": "object",
             "properties": {
-                "expression": {
-                    "type": "string",
-                    "description": "Mathematical expression, e.g. 'x**2 - 4', 'sin(x)/x, 0'",
-                },
+                "expression": {"type": "string", "description": "Math expression, e.g. 'x**2 - 4'"},
                 "operation": {
                     "type": "string",
-                    "description": "Operation to perform: simplify, expand, factor, solve, diff, integrate, limit, series, evaluate, latex_render",
+                    "description": "simplify | expand | factor | solve | diff | integrate | limit | series | evaluate | latex_render",
                     "default": "simplify",
                 },
-                "variable": {
-                    "type": "string",
-                    "description": "The symbolic variable to use (default: x)",
-                    "default": "x",
-                },
+                "variable": {"type": "string", "description": "Symbolic variable (default: x)", "default": "x"},
             },
             "required": ["expression"],
         },
-    ),
-    Tool(
-        name="set_canvas",
-        description=(
-            "Switch the active rendering canvas so the AI adapts its output format appropriately. "
-            "Canvases: browser | mobile | terminal | desktop | voice | api"
+    },
+    {
+        "name": "set_canvas",
+        "description": (
+            "Switch the active rendering canvas so the AI adapts its output format. "
+            "Types: browser | mobile | terminal | desktop | voice | api"
         ),
-        inputSchema={
+        "inputSchema": {
             "type": "object",
             "properties": {
-                "canvas_type": {
-                    "type": "string",
-                    "description": "Canvas type: browser, mobile, terminal, desktop, voice, api",
-                },
-                "metadata": {
-                    "type": "object",
-                    "description": "Optional extra context about the canvas (e.g. screen size, OS).",
-                },
+                "canvas_type": {"type": "string", "description": "browser | mobile | terminal | desktop | voice | api"},
+                "metadata": {"type": "object", "description": "Optional extra context (screen size, OS, etc.)"},
             },
             "required": ["canvas_type"],
         },
-    ),
-    Tool(
-        name="get_canvas",
-        description="Get the current active canvas context, its capabilities, and render hints.",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
-    ),
-    Tool(
-        name="list_canvases",
-        description="List all supported canvas types with their capabilities.",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
-    ),
+    },
+    {
+        "name": "get_canvas",
+        "description": "Get the current active canvas context and its render hints.",
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "list_canvases",
+        "description": "List all supported canvas types with their capabilities.",
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+    },
 ]
 
+# ---------------------------------------------------------------------------
+# Tool dispatcher
+# ---------------------------------------------------------------------------
+
+def dispatch_tool(name: str, arguments: dict) -> Any:
+    if name == "execute_code":
+        return execute_code(arguments["language"], arguments["code"])
+    if name == "test_code":
+        return test_code(arguments["language"], arguments["code"], arguments["expected_output"])
+    if name == "think_deeply":
+        return think_deeply(
+            problem=arguments["problem"],
+            steps=arguments.get("hints", []),
+            strategy=arguments.get("strategy", "chain_of_thought"),
+        )
+    if name == "solve_math":
+        return solve_math(
+            expression=arguments["expression"],
+            operation=arguments.get("operation", "simplify"),
+            variable=arguments.get("variable", "x"),
+        )
+    if name == "set_canvas":
+        return set_canvas(arguments["canvas_type"], arguments.get("metadata"))
+    if name == "get_canvas":
+        return get_canvas()
+    if name == "list_canvases":
+        return list_canvases()
+    return {"error": f"Unknown tool: {name}"}
 
 # ---------------------------------------------------------------------------
-# Tool handlers
+# JSON-RPC handler
 # ---------------------------------------------------------------------------
 
-@mcp.list_tools()
-async def list_tools() -> list[Tool]:
-    return TOOLS
+def handle_jsonrpc(body: dict, session_id: str) -> dict | None:
+    """
+    Process a JSON-RPC 2.0 request and return a response dict (or None for notifications).
+    """
+    rpc_id = body.get("id")
+    method = body.get("method", "")
+    params = body.get("params", {})
 
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
 
-@mcp.call_tool()
-async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+    def err(code, message):
+        return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
+
     try:
-        if name == "execute_code":
-            result = execute_code(arguments["language"], arguments["code"])
+        if method == "initialize":
+            return ok({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "kai-mcp-server", "version": "1.0.0"},
+            })
 
-        elif name == "test_code":
-            result = test_code(
-                arguments["language"],
-                arguments["code"],
-                arguments["expected_output"],
-            )
+        if method == "notifications/initialized":
+            return None  # no response for notifications
 
-        elif name == "think_deeply":
-            result = think_deeply(
-                problem=arguments["problem"],
-                steps=arguments.get("hints", []),
-                strategy=arguments.get("strategy", "chain_of_thought"),
-            )
+        if method == "ping":
+            return ok({})
 
-        elif name == "solve_math":
-            result = solve_math(
-                expression=arguments["expression"],
-                operation=arguments.get("operation", "simplify"),
-                variable=arguments.get("variable", "x"),
-            )
+        if method == "tools/list":
+            return ok({"tools": TOOLS})
 
-        elif name == "set_canvas":
-            result = set_canvas(
-                canvas_type=arguments["canvas_type"],
-                metadata=arguments.get("metadata"),
-            )
+        if method == "tools/call":
+            tool_name = params.get("name")
+            arguments = params.get("arguments", {})
+            if not tool_name:
+                return err(-32602, "Missing tool name")
+            result = dispatch_tool(tool_name, arguments)
+            return ok({
+                "content": [
+                    {"type": "text", "text": json.dumps(result, indent=2, default=str)}
+                ],
+                "isError": False,
+            })
 
-        elif name == "get_canvas":
-            result = get_canvas()
-
-        elif name == "list_canvases":
-            result = list_canvases()
-
-        else:
-            result = {"error": f"Unknown tool: {name}"}
-
-        return [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+        # Unknown method
+        if rpc_id is not None:
+            return err(-32601, f"Method not found: {method}")
+        return None
 
     except Exception as e:
-        return [TextContent(type="text", text=json.dumps({"error": str(e)}, indent=2))]
-
+        if rpc_id is not None:
+            return err(-32603, str(e))
+        return None
 
 # ---------------------------------------------------------------------------
-# SSE transport + Starlette app
+# SSE endpoint
 # ---------------------------------------------------------------------------
 
-sse_transport = SseServerTransport("/messages")
+async def sse_endpoint(request: Request) -> Response:
+    session_id = str(uuid.uuid4())
+    queue: asyncio.Queue = asyncio.Queue()
+    _sessions[session_id] = queue
 
+    async def event_stream():
+        # Tell the client which URL to POST messages to
+        yield f"event: endpoint\ndata: /messages?sessionId={session_id}\n\n"
+        try:
+            while True:
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=30.0)
+                    if msg is None:
+                        break
+                    yield f"event: message\ndata: {json.dumps(msg)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            _sessions.pop(session_id, None)
 
-async def handle_sse(request: Request) -> Response:
-    async with sse_transport.connect_sse(
-        request.scope, request.receive, request._send
-    ) as streams:
-        await mcp.run(
-            streams[0],
-            streams[1],
-            mcp.create_initialization_options(),
-        )
-    return Response()
+    async def stream_generator():
+        async for chunk in event_stream():
+            yield chunk.encode("utf-8")
 
+    return Response(
+        content=stream_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
-async def handle_messages(request: Request) -> Response:
-    await sse_transport.handle_post_message(request.scope, request.receive, request._send)
-    return Response()
+# ---------------------------------------------------------------------------
+# Messages endpoint (client POSTs JSON-RPC here)
+# ---------------------------------------------------------------------------
 
+async def messages_endpoint(request: Request) -> JSONResponse:
+    session_id = request.query_params.get("sessionId")
+    queue = _sessions.get(session_id)
+    if queue is None:
+        return JSONResponse({"error": "Unknown session"}, status_code=404)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON"}, status_code=400)
+
+    response = handle_jsonrpc(body, session_id)
+    if response is not None:
+        await queue.put(response)
+
+    return JSONResponse({"ok": True})
+
+# ---------------------------------------------------------------------------
+# Health check
+# ---------------------------------------------------------------------------
+
+async def health(request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok", "server": "kai-mcp-server", "tools": [t["name"] for t in TOOLS]})
+
+# ---------------------------------------------------------------------------
+# App
+# ---------------------------------------------------------------------------
 
 app = Starlette(
     routes=[
-        Route("/sse", endpoint=handle_sse),
-        Mount("/messages", app=sse_transport.handle_post_message),
+        Route("/sse", endpoint=sse_endpoint),
+        Route("/messages", endpoint=messages_endpoint, methods=["POST"]),
+        Route("/health", endpoint=health),
     ]
 )
-
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    import argparse
-
     parser = argparse.ArgumentParser(description="Kai MCP SSE Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8000, help="Port to listen on (default: 8000)")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    print(f"Starting MCP SSE Server on http://{args.host}:{args.port}")
-    print(f"SSE endpoint: http://{args.host}:{args.port}/sse")
-    print(f"Tools available: {[t.name for t in TOOLS]}")
+    print(f"Starting Kai MCP SSE Server")
+    print(f"SSE endpoint : http://{args.host}:{args.port}/sse")
+    print(f"Health check : http://{args.host}:{args.port}/health")
+    print(f"Tools        : {[t['name'] for t in TOOLS]}")
     print()
 
     uvicorn.run(app, host=args.host, port=args.port)

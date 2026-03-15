@@ -1,50 +1,29 @@
 # Kai MCP SSE Server
 
-A self-hosted MCP (Model Context Protocol) server with SSE transport.
-Gives any open-source AI (like Kai) extended capabilities.
+Self-hosted MCP (Model Context Protocol) server with SSE transport.
+Pure Python — no Rust, no compilation needed. Works on Termux.
 
 ---
 
-## Tools Available
+## Termux Setup
 
-| Tool | Description |
-|------|-------------|
-| `execute_code` | Run Lua, Python, JS, TypeScript, C, C++ snippets |
-| `test_code` | Run code and compare output to expected result |
-| `think_deeply` | Structured chain-of-thought / deep reasoning scaffold |
-| `solve_math` | Symbolic math: simplify, solve, diff, integrate, and more |
-| `set_canvas` | Tell the AI which rendering context is active (browser, mobile, terminal…) |
-| `get_canvas` | Get current canvas context and render hints |
-| `list_canvases` | List all supported canvas types |
-
----
-
-## Setup on Termux
-
-### 1. Install Termux packages
-
+### 1. Install system packages
 ```bash
 pkg update && pkg upgrade -y
 pkg install python nodejs clang lua54 -y
 ```
 
-### 2. Copy the mcp-server folder to your phone
-(via USB, Termux file share, GitHub, or any method you prefer)
-
-### 3. Install Python dependencies
-
+### 2. Install Python dependencies (pure Python, no Rust needed)
 ```bash
-cd mcp-server
-pip install -r requirements.txt
+pip install starlette uvicorn sympy anyio
 ```
 
-### 4. Run the server
-
+### 3. Start the server
 ```bash
 python server.py
 ```
 
-By default it runs on **http://0.0.0.0:8000**
+Runs on **http://0.0.0.0:8000** by default.
 
 Custom port:
 ```bash
@@ -53,106 +32,89 @@ python server.py --port 9000
 
 ---
 
-## Connect Kai to the Server
+## Connect Kai
 
-In your Kai / AI client configuration, set the MCP server URL to:
-
+In Kai's MCP settings, set the server URL to:
 ```
 http://localhost:8000/sse
 ```
 
-If connecting from another device on your local network:
-
+From another device on the same Wi-Fi:
 ```
 http://<your-phone-ip>:8000/sse
 ```
 
-Find your phone's IP with:
+Find your phone's IP:
 ```bash
 ip addr show wlan0
 ```
 
 ---
 
-## Tool Usage Examples
+## Tools
 
-### Execute Code
+| Tool | What it does |
+|------|-------------|
+| `execute_code` | Run Python, JavaScript, TypeScript, Lua, C, C++ |
+| `test_code` | Run code and compare stdout to expected output |
+| `think_deeply` | Structured reasoning scaffold (5 strategies) |
+| `solve_math` | Symbolic math: simplify, factor, solve, diff, integrate, limit, series |
+| `set_canvas` | Tell the AI which UI it's running in (browser, mobile, terminal…) |
+| `get_canvas` | Get current canvas context and render hints |
+| `list_canvases` | List all supported canvas types |
+
+---
+
+## Tool Examples
+
+### execute_code
 ```json
-{
-  "tool": "execute_code",
-  "arguments": {
-    "language": "python",
-    "code": "print(sum(range(1, 101)))"
-  }
-}
+{ "language": "python", "code": "print(sum(range(101)))" }
 ```
 
-### Test Code
+### test_code
 ```json
-{
-  "tool": "test_code",
-  "arguments": {
-    "language": "lua",
-    "code": "print('hello world')",
-    "expected_output": "hello world"
-  }
-}
+{ "language": "lua", "code": "print('hi')", "expected_output": "hi" }
 ```
 
-### Deep Thinking
+### think_deeply
 ```json
 {
-  "tool": "think_deeply",
-  "arguments": {
-    "problem": "Why does quicksort degrade to O(n²) on sorted input?",
-    "strategy": "first_principles"
-  }
+  "problem": "Why does quicksort degrade on sorted input?",
+  "strategy": "first_principles"
 }
 ```
 Strategies: `chain_of_thought`, `devil_advocate`, `first_principles`, `analogical`, `decompose`
 
-### Solve Math
+### solve_math
 ```json
-{
-  "tool": "solve_math",
-  "arguments": {
-    "expression": "x**2 - 5*x + 6",
-    "operation": "factor"
-  }
-}
+{ "expression": "x**2 - 5*x + 6", "operation": "factor" }
 ```
 Operations: `simplify`, `expand`, `factor`, `solve`, `diff`, `integrate`, `limit`, `series`, `evaluate`, `latex_render`
 
-### Set Canvas
+### set_canvas
 ```json
-{
-  "tool": "set_canvas",
-  "arguments": {
-    "canvas_type": "mobile"
-  }
-}
+{ "canvas_type": "mobile" }
 ```
 Canvas types: `browser`, `mobile`, `terminal`, `desktop`, `voice`, `api`
 
 ---
 
-## Supported Languages for Code Execution
+## Language Runtime Requirements on Termux
 
-| Language   | Termux package |
+| Language   | Install command |
 |------------|----------------|
-| Python     | built-in (`python`) |
+| Python     | already installed |
 | JavaScript | `pkg install nodejs` |
 | TypeScript | `npm install -g tsx` |
 | Lua        | `pkg install lua54` |
-| C          | `pkg install clang` |
-| C++        | `pkg install clang` |
+| C / C++    | `pkg install clang` |
 
 ---
 
-## Running on Local Network (so Kai on another device can reach it)
+## Verify server is running
 
 ```bash
-python server.py --host 0.0.0.0 --port 8000
+curl http://localhost:8000/health
 ```
-
-Then use `http://<your-local-ip>:8000/sse` in Kai's MCP settings.
+Should return: `{"status":"ok","server":"kai-mcp-server","tools":[...]}`
